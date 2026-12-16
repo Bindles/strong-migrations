@@ -50,23 +50,100 @@ assert!(dangerous.safer_alternative.is_some());
 
 ## API
 
-- `Operation`: `AddColumn`, `RemoveColumn`, `RenameColumn`, `ChangeColumn`, `AddIndex`, `RemoveIndex`, `AddReference`, `Execute`; `name()` returns the allowlist key.
-- `Checker::new`, `allow(name)`, `allow_all(names)`, `check`, `check_all`, `is_safe`.
-- `Finding { operation, safety, reason, safer_alternative, allowlisted }`.
-- `Safety`: `Safe` or `Dangerous`.
+| Item | Description |
+|---|---|
+| `Operation` | One migration operation: `AddColumn`, `RemoveColumn`, `RenameColumn`, `ChangeColumn`, `AddIndex`, `RemoveIndex`, `AddReference`, or `Execute`. |
+| `Operation::name()` | Return the stable allowlist key for the operation. |
+| `Safety` | `Safe` or `Dangerous`. |
+| `Finding { operation, safety, reason, safer_alternative, allowlisted }` | Result of checking one operation. `operation` is a clone of the checked operation. |
+| `Checker::new()` / `Checker::default()` | Create a checker with an empty allowlist. |
+| `Checker::allow(name)` | Return a checker with one operation name appended to its allowlist. |
+| `Checker::allow_all(names)` | Append several operation names to the allowlist in place. |
+| `Checker::check(&Operation)` | Classify one operation and return its `Finding`. |
+| `Checker::check_all(&[Operation])` | Check operations in order and return one finding per operation. |
+| `Checker::is_safe(&Operation)` | Return `true` when `check` reports `Safety::Safe`. |
+| `Checker.allowlist` | Public `Vec<String>` of allowlisted operation names. |
 
 ## Behaviour notes
 
-- `AddColumn` is safe only when it has no default and is nullable. Any default, or `NOT NULL` without a default, is dangerous.
-- `AddIndex` is safe when `concurrently` is true or `algorithm` is `concurrently` (case-insensitive). `RemoveIndex` is safe only with `concurrently`.
-- `AddReference` is safe without a foreign key; foreign keys are dangerous.
-- Remove, rename and type-change operations, and raw `Execute` SQL, are dangerous.
-- An allowlisted operation name returns `Safety::Safe` with `allowlisted = true`, reason `allowed by the caller's allowlist` and no alternative.
+- `Operation::name()` returns: `add_column`, `remove_column`, `rename_column`, `change_column`, `add_index`, `remove_index`, `add_reference` and `execute`.
+- Allowlist matching is exact and case-sensitive. `EXECUTE` does not allow `execute`. The allowlist is checked before classification.
+- An allowlisted operation returns `Safety::Safe`, `allowlisted = true`, reason `allowed by the caller's allowlist`, and `safer_alternative = None`. This applies to operations that would otherwise be safe as well as dangerous ones.
+- `AddColumn` is safe only when `default` is `None` and `nullable` is `true`. Any default is dangerous because adding a column with a default can rewrite the table; a `NOT NULL` column without a default is dangerous because existing rows have no value.
+- `AddIndex` is safe when `concurrently` is `true` or when `algorithm` is `concurrently` ignoring ASCII case. An algorithm with extra whitespace, such as `" concurrently "`, is not treated as safe. `RemoveIndex` is safe only when `concurrently` is `true`.
+- `AddReference` is safe when `foreign_key` is `false`; adding the foreign key with the reference is dangerous because validation can lock writes.
+- `RemoveColumn`, `RenameColumn`, `ChangeColumn` and `Execute` are always dangerous unless allowlisted.
+- Every dangerous non-allowlisted finding has a non-empty static reason and a `Some` safer alternative. Safe non-allowlisted findings have `None` as the alternative. `check_all` preserves input order, and an empty input returns an empty vector.
+- Checkers are cloneable; changing a cloned checker's allowlist does not change the original.
+
+## Examples
+
+Checking index and reference operations:
+
+```rust
+use strong_migrations::{Checker, Operation, Safety};
+
+let checker = Checker::new();
+let slow_index = Operation::AddIndex {
+    table: "posts".to_string(),
+    columns: vec!["title".to_string()],
+    concurrently: false,
+    algorithm: None,
+};
+let finding = checker.check(&slow_index);
+assert_eq!(finding.safety, Safety::Dangerous);
+assert_eq!(finding.safer_alternative, Some("build the index concurrently outside a transaction"));
+
+let fast_index = Operation::AddIndex {
+    table: "posts".to_string(),
+    columns: vec!["title".to_string()],
+    concurrently: false,
+    algorithm: Some("CONCURRENTLY".to_string()),
+};
+assert_eq!(checker.check(&fast_index).safety, Safety::Safe);
+
+let plain_reference = Operation::AddReference {
+    table: "comments".to_string(),
+    column: "post_id".to_string(),
+    foreign_key: false,
+};
+assert_eq!(checker.check(&plain_reference).safety, Safety::Safe);
+```
+
+Allowlisting reviewed operations:
+
+```rust
+use strong_migrations::{Checker, Operation, Safety};
+
+let mut checker = Checker::new();
+let sql = Operation::Execute {
+    sql: "UPDATE users SET admin = false".to_string(),
+};
+assert_eq!(checker.check(&sql).safety, Safety::Dangerous);
+checker.allow_all(&["execute"]);
+let finding = checker.check(&sql);
+assert_eq!(finding.safety, Safety::Safe);
+assert!(finding.allowlisted);
+assert_eq!(finding.reason, "allowed by the caller's allowlist");
+assert_eq!(finding.safer_alternative, None);
+assert!(checker.is_safe(&sql));
+```
+
+## Errors and edge cases
+
+- Classification never returns an error and never panics; every operation yields a `Finding`.
+- Table, column and SQL strings are carried through in the finding and are not parsed or validated.
+- `AddIndex` with `concurrently = true` is safe even if `algorithm` names another value; `AddReference` with `foreign_key = false` is safe without checking any nullable flag because the operation has no such field.
+- `allow_all(&[])` changes nothing, duplicate allowlist entries are kept, and `Checker.allowlist` can be edited directly as a public field.
+- An allowlisted safe operation still reports `allowlisted = true` and the allowlist reason.
+- `Findings` are cloneable, and `Safety` is `Copy`.
 
 ## Divergences and limits
 
-- Static checker only: no database connection, SQL parsing, Rails migration runner or automatic rewrite.
-- Every dangerous finding has a static reason and alternative. Zero runtime dependencies. MSRV 1.85.
+- This is a static checker only. It does not connect to a database, parse SQL, run Rails migrations or rewrite SQL automatically.
+- The operation model is intentionally small; safety rules are fixed and there is no custom rule or configuration API beyond the allowlist.
+- Reasons and alternatives are static strings tailored to the operation category, not specific table or column analysis.
+- Zero runtime dependencies. MSRV 1.85.
 
 ## Tests
 
