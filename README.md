@@ -25,8 +25,6 @@ Not on crates.io yet. Use a git dependency:
 strong-migrations = { git = "https://github.com/Bindles/strong-migrations" }
 ```
 
-Not on crates.io yet. Use a path dependency:
-
 Zero dependencies.
 
 ## Quick start
